@@ -1196,8 +1196,102 @@ struct ndtri : base<T, Eigen::internal::scalar_ndtri_op<T>> {};
 template <typename T>
 struct erfinv : base<T, Eigen::internal::scalar_erfinv_op<T>> {};
 
+namespace bfloat16_sigmoid_detail {
+
+// Primary template: no vectorized float-widened path for this packet type.
+template <typename Packet, typename Enable = void>
+struct PacketHelper {
+  static constexpr bool kSupported = false;
+};
+
+// Direct same-width float packet path (e.g., AVX Packet8bf, AVX-512
+// Packet16bf/Packet8bf, NEON Packet4bf): widen to float, run Eigen's float
+// logistic packetOp, and round back to bfloat16 once.
+template <typename Packet>
+struct PacketHelper<
+    Packet,
+    std::enable_if_t<
+        !std::is_same_v<Packet, bfloat16> &&
+        Eigen::internal::find_packet_by_size<
+            float, Eigen::internal::unpacket_traits<Packet>::size>::value &&
+        Eigen::internal::type_casting_traits<bfloat16, float>::VectorizedCast &&
+        Eigen::internal::type_casting_traits<float,
+                                             bfloat16>::VectorizedCast>> {
+  static constexpr bool kSupported = true;
+
+  EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE static Packet Run(const Packet& x) {
+    using FloatPacket = typename Eigen::internal::find_packet_by_size<
+        float, Eigen::internal::unpacket_traits<Packet>::size>::type;
+    const Eigen::internal::scalar_logistic_op<float> float_op;
+    return Eigen::internal::pcast<FloatPacket, Packet>(
+        float_op.packetOp(Eigen::internal::pcast<Packet, FloatPacket>(x)));
+  }
+};
+
+#if defined(EIGEN_VECTORIZE_NEON) || defined(EIGEN_VECTORIZE_SME)
+// NEON full bfloat16 packet (Packet8bf) spans two Packet4f halves.
+template <>
+struct PacketHelper<Eigen::internal::Packet8bf> {
+  static constexpr bool kSupported = true;
+
+  EIGEN_STRONG_INLINE static Eigen::internal::Packet8bf Run(
+      const Eigen::internal::Packet8bf& x) {
+    const Eigen::internal::scalar_logistic_op<float> float_op;
+    return Eigen::internal::F32ToBf16(
+        float_op.packetOp(Eigen::internal::Bf16ToF32Low(x)),
+        float_op.packetOp(Eigen::internal::Bf16ToF32High(x)));
+  }
+};
+#elif defined(EIGEN_VECTORIZE_VSX)
+// VSX Packet8bf splits into even and odd Packet4f halves.
+template <>
+struct PacketHelper<Eigen::internal::Packet8bf> {
+  static constexpr bool kSupported = true;
+
+  EIGEN_STRONG_INLINE static Eigen::internal::Packet8bf Run(
+      const Eigen::internal::Packet8bf& x) {
+    const Eigen::internal::scalar_logistic_op<float> float_op;
+    return Eigen::internal::F32ToBf16(
+        float_op.packetOp(Eigen::internal::Bf16ToF32Even(x)),
+        float_op.packetOp(Eigen::internal::Bf16ToF32Odd(x)));
+  }
+};
+#endif
+
+}  // namespace bfloat16_sigmoid_detail
+
+// TensorFlow-owned bfloat16 logistic functor.
+//
+// Eigen's generic scalar_logistic_op<bfloat16> evaluates exp(x) / (1 + exp(x))
+// in bfloat16, rounding after each intermediate operation and producing
+// non-monotonic and inaccurately rounded outputs. Widen to float, apply
+// Eigen's float logistic functor, and round once to bfloat16. Because Eigen's
+// host float scalar and packet paths differ by up to ~4.5 float32 ULPs, near
+// bfloat16 midpoint ties (e.g. -0.01171875) can differ by 1 bfloat16 ULP
+// depending on tensor length or shard boundaries.
+struct bfloat16_sigmoid_op {
+  EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE bfloat16
+  operator()(const bfloat16& x) const {
+    return bfloat16(
+        Eigen::internal::scalar_logistic_op<float>()(static_cast<float>(x)));
+  }
+
+  EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE bfloat16
+  packetOp(const bfloat16& x) const {
+    return (*this)(x);
+  }
+
+  template <typename Packet>
+  EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE Packet packetOp(const Packet& x) const {
+    return bfloat16_sigmoid_detail::PacketHelper<Packet>::Run(x);
+  }
+};
+
 template <typename T>
 struct sigmoid : base<T, Eigen::internal::scalar_logistic_op<T>> {};
+
+template <>
+struct sigmoid<bfloat16> : base<bfloat16, bfloat16_sigmoid_op> {};
 
 template <typename T>
 struct sin : base<T, Eigen::internal::scalar_sin_op<T>> {};
@@ -1632,5 +1726,24 @@ struct BCastSelectFunctor {
 
 }  // end namespace functor
 }  // end namespace tensorflow
+
+namespace Eigen {
+namespace internal {
+
+template <>
+struct functor_traits<tensorflow::functor::bfloat16_sigmoid_op> {
+  enum {
+    Cost = functor_traits<scalar_logistic_op<float>>::Cost +
+           2 * NumTraits<float>::AddCost,
+    PacketAccess = functor_traits<scalar_logistic_op<float>>::PacketAccess &&
+                   tensorflow::functor::bfloat16_sigmoid_detail::PacketHelper<
+                       typename packet_traits<bfloat16>::type>::kSupported &&
+                   tensorflow::functor::bfloat16_sigmoid_detail::PacketHelper<
+                       typename packet_traits<bfloat16>::half>::kSupported,
+  };
+};
+
+}  // namespace internal
+}  // namespace Eigen
 
 #endif  // TENSORFLOW_CORE_KERNELS_CWISE_OPS_H_
